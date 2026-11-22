@@ -10,136 +10,15 @@ from dataclasses import dataclass
 from fractions import Fraction
 from functools import reduce
 from math import lcm
-from typing import Iterator, Literal, TypeAlias
+from typing import Iterator
 
-ID = '[A-Za-z][A-Za-z0-9_]*'
-PATH = f'{ID}(?:\\.{ID})*'
-
-
-class LanguageError(ValueError):
-    """Invalid prompt syntax, semantics, or exact sampling budget."""
-
-    def __init__(self, message: str, offset: int | None = None) -> None:
-        super().__init__(message)
-        self.offset = offset
-
-
-@dataclass(frozen=True)
-class Text:
-    value: str
-
-@dataclass(frozen=True)
-class Ref:
-    name: str
-
-@dataclass(frozen=True)
-class Computed:
-    expression: str
-
-@dataclass(frozen=True)
-class Call:
-    name: str
-    args: tuple[str, ...]
-
-@dataclass(frozen=True)
-class Parameter:
-    name: str
-    kind: str
-    default: str | None
-
-@dataclass(frozen=True)
-class Function:
-    params: tuple[Parameter, ...]
-    body: tuple[Node, ...]
-
-@dataclass(frozen=True)
-class Conditional:
-    condition: str
-    children: tuple[Node, ...]
-
-@dataclass(frozen=True)
-class Branch:
-    children: tuple[Node, ...]
-    facts: frozenset[str]
-    weight: Fraction
-
-@dataclass(frozen=True)
-class Choice:
-    branches: tuple[Branch, ...]
-
-
-Node: TypeAlias = Text | Ref | Call | Computed | Conditional | Choice
-Expression: TypeAlias = (
-    tuple[Literal['name'], str]
-    | tuple[Literal['not'], 'Expression']
-    | tuple[Literal['and', 'or'], 'Expression', 'Expression']
+from .dynamic_prompt_ast import (
+    BinaryExpr, Branch, Call, Choice, Computed, Conditional, Derivation, Expression,
+    Fragment, Function, NameExpr, Node, NotExpr, Outcome, Parameter, Ref, Text,
 )
-Fragment: TypeAlias = str | tuple[Literal['if'], str, tuple['Fragment', ...]]
-Derivation: TypeAlias = tuple[tuple[Fragment, ...], frozenset[str], Fraction]
-Outcome: TypeAlias = tuple[str, frozenset[str], Fraction]
-
-def split_args(source: str) -> tuple[str, ...]:
-    """Split a call or signature without splitting quoted or nested commas."""
-    if not source.strip():
-        return ()
-    args = []
-    start = 0
-    depth = 0
-    quote = ''
-    escaped = False
-    for i, char in enumerate(source):
-        if escaped:
-            escaped = False
-            continue
-        if char == '\\' and quote:
-            escaped = True
-            continue
-        if quote:
-            if char == quote:
-                quote = ''
-            continue
-        if char in '\"\'':
-            quote = char
-        elif char == '(':
-            depth += 1
-        elif char == ')':
-            depth -= 1
-            if depth < 0:
-                raise LanguageError('unbalanced function arguments')
-        elif char == ',' and depth == 0:
-            args.append(source[start:i].strip())
-            start = i + 1
-    if quote or depth:
-        raise LanguageError('unclosed function arguments')
-    args.append(source[start:].strip())
-    if not all(args):
-        raise LanguageError('empty function argument')
-    return tuple(args)
-
-
-def read_call(source: str, start: int) -> tuple[tuple[str, ...], int]:
-    """Read the balanced parentheses of a call, preserving argument source."""
-    depth = 0
-    quote = ''
-    escaped = False
-    for i in range(start, len(source)):
-        char = source[i]
-        if escaped:
-            escaped = False
-        elif char == '\\' and quote:
-            escaped = True
-        elif quote:
-            if char == quote:
-                quote = ''
-        elif char in '\"\'':
-            quote = char
-        elif char == '(':
-            depth += 1
-        elif char == ')':
-            depth -= 1
-            if depth == 0:
-                return split_args(source[start + 1:i]), i + 1
-    raise LanguageError('unclosed function call')
+from .dynamic_prompt_syntax import (
+    ID, PATH, LanguageError, choice_sections, declaration_braces, read_call, read_computed, split_args,
+)
 
 
 class Reader:
@@ -179,12 +58,10 @@ class Reader:
                 continue
             if c == '$':
                 if self.data.startswith('${', self.pos):
-                    end = self.data.find('}', self.pos + 2)
-                    if end < 0:
-                        self.fail('unclosed computed expression')
+                    expression, end = read_computed(self.data, self.pos, self.base)
                     flush()
-                    parts.append(Computed(self.data[self.pos + 2:end].strip()))
-                    self.pos = end + 1
+                    parts.append(Computed(expression))
+                    self.pos = end
                     continue
                 m = re.match(PATH, self.data[self.pos + 1:])
                 if not m:
@@ -196,7 +73,7 @@ class Reader:
                 while call_start < len(self.data) and self.data[call_start] in ' \t':
                     call_start += 1
                 if call_start < len(self.data) and self.data[call_start] == '(':
-                    args, self.pos = read_call(self.data, call_start)
+                    args, self.pos = read_call(self.data, call_start, self.base)
                     parts.append(Call(name, args))
                 else:
                     parts.append(Ref(name))
@@ -223,36 +100,7 @@ class Reader:
         return tuple(parts)
 
     def choice(self) -> Choice:
-        # Scan nested choices and escapes before parsing each alternative.
-        start = self.pos
-        opening = start - 1
-        depth = 0
-        escaped = False
-        sections = []
-        while self.pos < len(self.data):
-            c = self.data[self.pos]
-            if escaped:
-                escaped = False
-                self.pos += 1
-                continue
-            if c == '\\':
-                escaped = True
-                self.pos += 1
-                continue
-            if c == '{':
-                depth += 1
-            elif c == '}':
-                if depth == 0:
-                    sections.append((self.data[start:self.pos], start))
-                    self.pos += 1
-                    break
-                depth -= 1
-            elif c == '|' and depth == 0:
-                sections.append((self.data[start:self.pos], start))
-                start = self.pos + 1
-            self.pos += 1
-        else:
-            self.fail('unclosed choice', opening)
+        sections, self.pos = choice_sections(self.data, self.pos, self.base)
         if len(sections) < 2:
             self.fail('a choice needs at least two branches')
         branches = []
@@ -294,6 +142,8 @@ def parse_expr(expr: str) -> Expression:
     tokens = re.findall(f'{PATH}|[!&|()]', expr)
     if ''.join(tokens) != re.sub('\\s+', '', expr):
         raise LanguageError('invalid Boolean expression')
+    if len(tokens) > 512:
+        raise LanguageError('Boolean expression too complex')
     pos = 0
 
     def atom() -> Expression:
@@ -303,7 +153,7 @@ def parse_expr(expr: str) -> Expression:
         t = tokens[pos]
         pos += 1
         if t == '!':
-            return ('not', atom())
+            return NotExpr(atom())
         if t == '(':
             e = ors()
             if pos == len(tokens) or tokens[pos] != ')':
@@ -311,7 +161,7 @@ def parse_expr(expr: str) -> Expression:
             pos += 1
             return e
         if re.fullmatch(PATH, t):
-            return ('name', t)
+            return NameExpr(t)
         raise LanguageError('invalid expression token')
 
     def ands() -> Expression:
@@ -319,7 +169,7 @@ def parse_expr(expr: str) -> Expression:
         v = atom()
         while pos < len(tokens) and tokens[pos] == '&':
             pos += 1
-            v = ('and', v, atom())
+            v = BinaryExpr('and', v, atom())
         return v
 
     def ors() -> Expression:
@@ -327,7 +177,7 @@ def parse_expr(expr: str) -> Expression:
         v = ands()
         while pos < len(tokens) and tokens[pos] == '|':
             pos += 1
-            v = ('or', v, ands())
+            v = BinaryExpr('or', v, ands())
         return v
     result = ors()
     if pos != len(tokens):
@@ -335,16 +185,15 @@ def parse_expr(expr: str) -> Expression:
     return result
 
 def eval_expr(e: Expression, facts: frozenset[str] | set[str]) -> bool:
-    kind = e[0]
-    if kind == 'name':
-        return e[1] in facts
-    if kind == 'not':
-        return not eval_expr(e[1], facts)
-    if kind == 'and':
-        return eval_expr(e[1], facts) and eval_expr(e[2], facts)
-    if kind == 'or':
-        return eval_expr(e[1], facts) or eval_expr(e[2], facts)
-    raise AssertionError(kind)
+    if isinstance(e, NameExpr):
+        return e.name in facts
+    if isinstance(e, NotExpr):
+        return not eval_expr(e.operand, facts)
+    if isinstance(e, BinaryExpr):
+        if e.operator == 'and':
+            return eval_expr(e.left, facts) and eval_expr(e.right, facts)
+        return eval_expr(e.left, facts) or eval_expr(e.right, facts)
+    raise AssertionError(type(e))
 
 @dataclass
 class Program:
@@ -371,23 +220,26 @@ def parse(source: str) -> Program:
     lines = source.splitlines(keepends=True)
     offset = 0
     started = False
-    depth = 0
+    current = ''
     for line in lines:
         stripped = line.strip().lstrip('\ufeff').strip()
         if not started and (not stripped or stripped.startswith('#')):
             offset += len(line)
             continue
-        if depth == 0 and stripped and not stripped.startswith('#') and not re.match(
+        if not current and stripped and not stripped.startswith('#') and not re.match(
                 r'(?:choose|let|const|fn|require|prefer)\s+', stripped):
             break
         started = True
         if not stripped.startswith('#'):
-            depth += line.count('{') - line.count('}')
+            current += line
+            depth = declaration_braces(current)
             if depth < 0:
                 raise LanguageError('malformed declaration brace')
+            if depth == 0:
+                current = ''
         offset += len(line)
     if started:
-        if depth:
+        if current:
             raise LanguageError('unclosed declaration', source.rfind('{', 0, offset))
         header = source[:offset].lstrip('\ufeff')
         body_start = offset
@@ -397,18 +249,17 @@ def parse(source: str) -> Program:
         body = body[skipped:]
         statements = []
         cur = ''
-        depth = 0
         for line in header.splitlines():
             if line.lstrip().startswith('#') or (not cur and not line.strip()):
                 continue
             cur += ('\n' if cur else '') + line
-            depth += line.count('{') - line.count('}')
+            depth = declaration_braces(cur)
             if depth < 0:
                 raise LanguageError('malformed declaration brace')
             if depth == 0:
                 statements.append(cur.strip())
                 cur = ''
-        if cur or depth:
+        if cur:
             raise LanguageError('unclosed declaration statement')
         search_start = 0
         for st in statements:
@@ -505,6 +356,8 @@ def parse(source: str) -> Program:
 
 def read_value(source: str, kind: str) -> object:
     """Only literal data is executable as a function argument."""
+    if len(source) > 10000:
+        raise LanguageError('function literal too large')
     try:
         value = ast.literal_eval(source)
     except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError) as e:
@@ -529,6 +382,8 @@ def evaluate(source: str, variables: dict[str, object]) -> object:
     builtins = {'upper': str.upper, 'lower': str.lower, 'title': str.title,
                 'len': len, 'str': str, 'int': int, 'float': float,
                 'abs': abs, 'round': round, 'min': min, 'max': max}
+    if len(source) > 10000:
+        raise LanguageError('computed expression too large')
     try:
         tree = ast.parse(source, mode='eval')
     except SyntaxError as e:
@@ -713,11 +568,11 @@ def validate(p: Program) -> None:
                 raise LanguageError('fact-emitting choice inside conditional')
 
     def refs(expr: Expression) -> set[str]:
-        if expr[0] == 'name':
-            return {expr[1]}
-        if expr[0] == 'not':
-            return refs(expr[1])
-        return refs(expr[1]) | refs(expr[2])
+        if isinstance(expr, NameExpr):
+            return {expr.name}
+        if isinstance(expr, NotExpr):
+            return refs(expr.operand)
+        return refs(expr.left) | refs(expr.right)
     for lhs, rhs in p.requirements:
         if (refs(lhs) | refs(rhs)) - names:
             raise LanguageError('unknown rule symbol')

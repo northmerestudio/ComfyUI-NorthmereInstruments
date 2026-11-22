@@ -81,30 +81,27 @@ def _render(
 
 
 def _expr_names(expr: language.Expression) -> set[str]:
-    if expr[0] == 'name':
-        return {expr[1]}
-    if expr[0] == 'not':
-        return _expr_names(expr[1])
-    return _expr_names(expr[1]) | _expr_names(expr[2])
+    if isinstance(expr, language.NameExpr):
+        return {expr.name}
+    if isinstance(expr, language.NotExpr):
+        return _expr_names(expr.operand)
+    return _expr_names(expr.left) | _expr_names(expr.right)
 
 
 def _tri(
     expr: language.Expression, present: frozenset[str], possible: set[str],
 ) -> bool | None:
     """False/True/None for definitely false/true/as-yet-undecided."""
-    typ = expr[0]
-    if typ == 'name':
-        return True if expr[1] in present else None if expr[1] in possible else False
-    if typ == 'not':
-        value = _tri(expr[1], present, possible)
+    if isinstance(expr, language.NameExpr):
+        return True if expr.name in present else None if expr.name in possible else False
+    if isinstance(expr, language.NotExpr):
+        value = _tri(expr.operand, present, possible)
         return None if value is None else not value
-    a = _tri(expr[1], present, possible)
-    b = _tri(expr[2], present, possible)
-    if typ == 'and':
+    a = _tri(expr.left, present, possible)
+    b = _tri(expr.right, present, possible)
+    if expr.operator == 'and':
         return False if a is False or b is False else True if a is True and b is True else None
-    if typ == 'or':
-        return True if a is True or b is True else False if a is False and b is False else None
-    raise AssertionError(typ)
+    return True if a is True or b is True else False if a is False and b is False else None
 
 
 def _bounded_sample(p: language.Program, seed: int) -> tuple[str, dict[str, object]]:
