@@ -8,6 +8,7 @@ import logging
 import math
 import random
 import re
+from dataclasses import dataclass
 from typing import Literal, TypeAlias
 
 from . import dynamic_prompt_parser as language
@@ -16,6 +17,9 @@ MAX_NODES = 30000
 MAX_RENDERED = 1000000
 MAX_SEARCH = 200000
 EXACT_BUDGET = 12000
+MAX_FAILED_STATES = 4096
+MAX_STATE_ITEMS = 256
+INITIAL_SEARCH = 1024
 
 
 class PromptLanguageError(ValueError):
@@ -104,6 +108,18 @@ def _tri(
     return True if a is True or b is True else False if a is False and b is False else None
 
 
+_StateKey: TypeAlias = tuple[frozenset[str], tuple[int, ...]]
+
+
+@dataclass
+class _SearchFrame:
+    nodes: tuple[language.Node, ...]
+    selected: frozenset[str]
+    index: int
+    remaining: list[language.Branch]
+    key: _StateKey | None
+
+
 def _bounded_sample(p: language.Program, seed: int) -> tuple[str, dict[str, object]]:
     rng = random.Random(seed)
     tree = _expand_refs(p.body, p.templates, [0])
@@ -114,56 +130,145 @@ def _bounded_sample(p: language.Program, seed: int) -> tuple[str, dict[str, obje
     tree = tuple(decisions) + tree
     drivers = set().union(*(_expr_names(a) | _expr_names(b) for a, b in p.requirements)) if p.requirements else set()
     pref_names = set().union(*(_expr_names(a) for a, _ in p.preferences)) if p.preferences else set()
-    count = [0]
+    # The expanded tree retains every choice for the lifetime of the search.
+    tags_by_id: dict[int, frozenset[str]] = {}
+    rule_names = [(_expr_names(a) | _expr_names(b)) for a, b in p.requirements]
+    failed: set[_StateKey] = set()
+    frames: list[_SearchFrame] = []
+    nodes = tree
+    selected: frozenset[str] = frozenset()
+    attempts = 0
+    pruning = False
 
-    def search(
-        nodes: tuple[language.Node, ...], selected: frozenset[str],
-    ) -> tuple[tuple[language.Node, ...], frozenset[str]] | None:
-        count[0] += 1
-        if count[0] > MAX_SEARCH:
-            raise PromptLanguageError('Bounded constraint search exhausted; simplify rules or choices')
-        possible = _possible(nodes)
-        for a, b in p.requirements:
-            lhs = _tri(a, selected, possible)
-            rhs = _tri(b, selected, possible)
-            if lhs is True and rhs is False:
-                return None
-        candidates = []
-        for i, node in enumerate(nodes):
-            if isinstance(node, language.Choice):
-                tags = _possible((node,))
-                if tags:
-                    priority = 3 if tags & pref_names else 2 if tags & drivers else 1
-                    candidates.append((priority, i, node))
-        if not candidates:
-            if all((not language.eval_expr(a, selected) or language.eval_expr(b, selected) for a, b in p.requirements)):
-                return (nodes, selected)
-            return None
-        _, index, choice = max(candidates, key=lambda t: t[0])
-        remaining = list(choice.branches)
-        while remaining:
-            weights = []
-            for branch in remaining:
+    def tags_for(node: language.Choice) -> frozenset[str]:
+        identity = id(node)
+        if identity not in tags_by_id:
+            tags_by_id[identity] = frozenset(_possible((node,)))
+        return tags_by_id[identity]
+
+    def remember(key: _StateKey | None) -> None:
+        if key is not None and len(failed) < MAX_FAILED_STATES:
+            failed.add(key)
+
+    def constrained_choice(
+        candidates: list[tuple[int, int, language.Choice]],
+        active: list[int],
+    ) -> tuple[int, list[language.Branch]]:
+        # Prefer the choice with the fewest branches that can still satisfy
+        # the active rules. A branch is rejected only on a definite violation.
+        best_index = candidates[0][1]
+        best_branches: list[language.Branch] | None = None
+        active_names: set[str] = set().union(*(rule_names[i] for i in active))
+        ordered = sorted(candidates, key=lambda c: (len(c[2].branches), -c[0], c[1]))
+        for _, index, choice in ordered:
+            tags = tags_for(choice)
+            if not tags & active_names:
+                continue
+            affected = [p.requirements[i] for i in active if tags & rule_names[i]]
+            other: set[str] = set()
+            for _, j, node in candidates:
+                if j != index:
+                    other.update(tags_for(node))
+            viable: list[language.Branch] = []
+            for branch in choice.branches:
                 after = selected | branch.facts
+                future = other | _possible(branch.children)
+                if not any(_tri(a, after, future) is True and _tri(b, after, future) is False
+                           for a, b in affected):
+                    viable.append(branch)
+                    if best_branches is not None and len(viable) >= len(best_branches):
+                        break
+            if best_branches is None or len(viable) < len(best_branches):
+                best_index, best_branches = index, viable
+                if not best_branches:
+                    break
+        if best_branches is None:
+            _, index, choice = max(candidates, key=lambda c: c[0])
+            return index, list(choice.branches)
+        return best_index, best_branches
+
+    while True:
+        attempts += 1
+        if attempts > MAX_SEARCH:
+            raise PromptLanguageError('Bounded constraint search exhausted; simplify rules or choices')
+        if p.requirements and not pruning and attempts > INITIAL_SEARCH:
+            # Keep the original weighted search for ordinary seeds. Restart
+            # difficult searches once, within the same overall attempt budget.
+            pruning = True
+            rng.seed(seed)
+            nodes, selected = tree, frozenset()
+            frames.clear()
+        possible: set[str] = set()
+        candidates: list[tuple[int, int, language.Choice]] = []
+        pending: list[int] = []
+        for i, node in enumerate(nodes):
+            if not isinstance(node, language.Choice):
+                continue
+            tags = tags_for(node)
+            possible.update(tags)
+            if not tags:
+                continue
+            relevant = bool(tags & drivers)
+            if pruning and relevant:
+                pending.append(id(node))
+            priority = 3 if tags & pref_names else 2 if relevant else 1
+            candidates.append((priority, i, node))
+        # Only rule facts and remaining rule-producing choices affect feasibility.
+        key: _StateKey | None = None
+        if pruning and p.requirements:
+            rule_facts = selected & drivers
+            if len(rule_facts) + len(pending) <= MAX_STATE_ITEMS:
+                key = (rule_facts, tuple(pending))
+        if key is None or key not in failed:
+            viable = True
+            active: list[int] = []
+            for i, (a, b) in enumerate(p.requirements):
+                lhs, rhs = _tri(a, selected, possible), _tri(b, selected, possible)
+                if lhs is True and rhs is False:
+                    viable = False
+                    break
+                if pruning and lhs is not False and rhs is not True:
+                    active.append(i)
+            if viable and not candidates:
+                return (_render(nodes, selected, rng, [0]),
+                        {'mode': 'approximate', 'facts': sorted(selected), 'attempts': attempts})
+            if viable:
+                if pruning and active:
+                    index, branches = constrained_choice(candidates, active)
+                else:
+                    _, index, choice = max(candidates, key=lambda c: c[0])
+                    branches = list(choice.branches)
+                if branches:
+                    frames.append(_SearchFrame(nodes, selected, index, branches, key))
+                else:
+                    remember(key)
+            else:
+                remember(key)
+
+        # Depth-first backtracking without growing the Python call stack.
+        while frames:
+            frame = frames[-1]
+            if not frame.remaining:
+                remember(frame.key)
+                frames.pop()
+                continue
+            weights: list[float] = []
+            for branch in frame.remaining:
+                after = frame.selected | branch.facts
                 w = float(branch.weight)
                 for predicate, factor in p.preferences:
-                    if language.eval_expr(predicate, after) and (not language.eval_expr(predicate, selected)):
+                    if language.eval_expr(predicate, after) and not language.eval_expr(predicate, frame.selected):
                         w *= float(factor)
                 if not math.isfinite(w) or w <= 0:
                     raise PromptLanguageError('Preference weights overflow')
                 weights.append(w)
-            idx = rng.choices(range(len(remaining)), weights=weights, k=1)[0]
-            branch = remaining.pop(idx)
-            proposal = nodes[:index] + branch.children + nodes[index + 1:]
-            answer = search(proposal, selected | branch.facts)
-            if answer is not None:
-                return answer
-        return None
-    resolved = search(tree, frozenset())
-    if resolved is None:
-        raise PromptLanguageError('No rule-consistent selection found')
-    nodes, facts = resolved
-    return (_render(nodes, facts, rng, [0]), {'mode': 'approximate', 'facts': sorted(facts), 'attempts': count[0]})
+            idx = rng.choices(range(len(frame.remaining)), weights=weights, k=1)[0]
+            branch = frame.remaining.pop(idx)
+            nodes = frame.nodes[:frame.index] + branch.children + frame.nodes[frame.index + 1:]
+            selected = frame.selected | branch.facts
+            break
+        else:
+            raise PromptLanguageError('No rule-consistent selection found')
 
 
 SamplingMode: TypeAlias = Literal['auto', 'exact', 'approximate']
@@ -188,6 +293,8 @@ def expand_prompt(
         raise PromptLanguageError('Legacy v3 @directive syntax is unsupported; convert this template to the current syntax')
     try:
         p = language.parse(source)
+    except RecursionError as e:
+        raise PromptLanguageError('Prompt nesting exceeds recursion limit') from e
     except language.LanguageError as e:
         if e.offset is not None:
             line = source.count('\n', 0, e.offset) + 1
@@ -203,9 +310,14 @@ def expand_prompt(
                 output, facts = language.exact_sample(p, seed - 2 ** 64, outcomes)
             trace = {'mode': 'exact', 'facts': sorted(facts), 'states': len(outcomes)}
             return (output, trace) if with_trace else output
+        except RecursionError as e:
+            raise PromptLanguageError('Prompt nesting exceeds recursion limit') from e
         except language.LanguageError as e:
             if 'budget exceeded' not in str(e) or mode == 'exact':
                 raise PromptLanguageError(str(e)) from e
-    result, trace = _bounded_sample(p, seed)
+    try:
+        result, trace = _bounded_sample(p, seed)
+    except RecursionError as e:
+        raise PromptLanguageError('Prompt nesting exceeds recursion limit') from e
     logging.getLogger(__name__).debug('Northmere prompt used bounded approximate search: %s', trace)
     return (result, trace) if with_trace else result
