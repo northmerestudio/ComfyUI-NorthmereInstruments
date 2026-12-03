@@ -57,3 +57,13 @@ def test_filter_selection() -> None:
     assert filter_groups(catalog, 'no-such-group') == []
     assert visible_selection([], preferences[0]) is None
     assert filter_groups(catalog, '  OUTFIT.FORMAL  ') == [0]
+
+
+def test_full_branch_labels() -> None:
+    text = ' '.join(['a long branch description'] * 12)
+    source = '{' + text + ' @2 | alternative}'
+    catalog = core.Catalog(source)
+    assert catalog.groups[0].options[0].label == text
+    assert core.Catalog(catalog.edit(catalog.groups[0], {0: '3'})).groups[0].options[0].label == text
+    from tools.studio_model import filter_groups
+    assert filter_groups(catalog, text[-120:]) == [0]

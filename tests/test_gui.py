@@ -1,4 +1,4 @@
-"""Run on a GTK4 desktop or using xvfb-run. Tests actual widgets, not mocks."""
+"""GTK4 integration tests."""
 import tempfile
 import time
 import unittest
@@ -63,7 +63,7 @@ class GuiTests(unittest.TestCase):
     def test_theme_and_rows(self) -> None:
         w = self.w
         for i, theme in [(2, 'Dark'), (1, 'Light'), (0, 'System')]:
-            w.theme.set_selected(i)
+            w.theme_action.activate(GLib.Variant.new_string(theme))
             self.pump()
             self.assertEqual(Adw.StyleManager.get_default().get_color_scheme(), ui.THEME_VALUES[i])
             self.assertIn(theme, ui.CONFIG.read_text())
@@ -94,14 +94,17 @@ class GuiTests(unittest.TestCase):
         w.select_option()
         w.weight.set_text('5')
         w.apply()
-        self.assertIn('previous weights', w.detail.get_label())
+        self.assertTrue(w.result_notice.get_visible())
+        self.assertIn('previous weights', w.result_notice.get_label())
+        self.assertFalse(w.pin_b.get_sensitive())
         w.run()
         self.wait()
         self.assertEqual(w.m.result.facts['outfit.formal'], 833)
         self.assertEqual(w.options.store.get_item(1).values[-1], '+591')
         w.expr.set_text('outfit.formal')
         w.count_expr()
-        self.assertIn('833 / 1,000', w.expr_result.get_label())
+        self.assertIn('833 of 1,000', w.expr_result.get_label())
+        self.assertFalse(w.result_notice.get_visible())
         dest = Path(self.temp.name) / 'tuned.txt'
         csv = Path(self.temp.name) / 'results.csv'
         w.save_path(dest)
@@ -147,6 +150,64 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(w.m.result.success, 50)
         w.focus = 1
         w.refresh_results()
-        self.assertIn('branch tracking off', w.detail.get_label())
+        self.assertIn('Branch tracking off', w.detail.get_label())
+    def test_navigation_and_comparison(self) -> None:
+        w = self.w
+        self.assertIsInstance(w.groups.view, Gtk.ListView)
+        self.assertIsInstance(w.stack, Adw.ViewStack)
+        self.assertIsInstance(w.options.view, Gtk.ColumnView)
+        self.assertEqual(w.options.columns[0].get_fixed_width(), 260)
+        self.assertTrue(all(c.get_fixed_width() == -1 for c in w.options.columns[1:]))
+        self.assertFalse(w.chart_expander.get_expanded())
+        self.assertFalse(w.chart_expander.get_sensitive())
+        self.assertFalse(w.status.get_visible())
+        self.assertFalse(w.stop_b.get_visible())
+        self.assertTrue(w.actions['run'].get_enabled())
+        w.stack.set_visible_child_name('facts')
+        self.assertEqual(w.stack.get_visible_child_name(), 'facts')
+        w.stack.set_visible_child_name('diagnostics')
+        self.assertEqual(w.stack.get_visible_child_name(), 'diagnostics')
+        w.stack.set_visible_child_name('distribution')
+        w.count.set_text('50')
+        w.run()
+        self.assertTrue(w.stop_b.get_visible())
+        self.assertFalse(w.run_b.get_visible())
+        self.wait()
+        self.assertFalse(w.stop_b.get_visible())
+        self.assertTrue(w.run_b.get_visible())
+        self.assertEqual(w.options.store.get_item(0).values[-1], '')
+        w.chart_expander.set_expanded(True)
+        self.pump()
+        self.assertTrue(w.chart.get_first_child())
+        w.chart_expander.set_expanded(False)
+        self.assertIsNone(w.chart.get_first_child())
+
+    def test_dialog_actions(self) -> None:
+        w = self.w
+        w.edit({0: '4'})
+        self.assertTrue(w.result_notice.get_visible() is False)
+        called: list[str] = []
+        w.discard(lambda: called.append('discard'))
+        dialog = next(d for d in w.dialogs if isinstance(d, Adw.MessageDialog))
+        self.assertEqual(dialog.get_response_label('save'), 'Save As')
+        self.assertEqual(dialog.get_response_label('discard'), 'Discard')
+        self.assertEqual(dialog.get_close_response(), 'cancel')
+        dialog.response('cancel')
+        self.pump()
+        self.assertEqual(called, [])
+        w.discard(lambda: called.append('discard'))
+        dialog = next(d for d in w.dialogs if isinstance(d, Adw.MessageDialog))
+        dialog.response('discard')
+        self.pump()
+        self.assertEqual(called, ['discard'])
+        w.bulk()
+        self.pump()
+        window = next(d for d in w.dialogs if isinstance(d, Adw.Window))
+        self.assertIsNotNone(window)
+        window.close()
+        self.pump()
+
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

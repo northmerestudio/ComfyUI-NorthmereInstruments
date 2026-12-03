@@ -27,7 +27,7 @@ def weight_string(weight: Fraction) -> str:
 
 
 def percent(n: int | Fraction, d: int | Fraction) -> str:
-    return f'{100 * n / d:.1f}%' if d else '—'
+    return f'{100 * n / d:.1f}%' if d else ''
 
 
 def group_name(group: core.Group) -> str:
@@ -57,7 +57,7 @@ def run_batch(source: str, count: int, seed: int, mode: str, jobs: int, branches
     if count < 1 or seed < 0 or seed + count > 2**64 or jobs < 1:
         raise ValueError('Invalid sample count, seed range or worker count.')
     start = time.monotonic()
-    notify('phase', 'Checking sampler…')
+    notify('phase', 'Checking sampler')
     engine = core.Engine(source, mode, branches)
     engine.verify(sorted({seed, seed + count // 2, seed + count - 1}))
     if cancel.is_set():
@@ -82,7 +82,7 @@ def run_batch(source: str, count: int, seed: int, mode: str, jobs: int, branches
         if done % 10 == 0 or done == count:
             notify('progress', (done, count, len(result.failures), time.monotonic() - start))
 
-    notify('phase', 'Sampling…')
+    notify('phase', 'Sampling')
     if jobs == 1:
         for s in range(seed, seed + count):
             if cancel.is_set():
@@ -105,7 +105,7 @@ def run_batch(source: str, count: int, seed: int, mode: str, jobs: int, branches
                 if cancel.is_set():
                     for future in pending:
                         future.cancel()
-                    notify('phase', 'Stopping…')
+                    notify('phase', 'Stopping')
                     raise Cancelled()
                 finished, pending = wait(pending, timeout=.15, return_when=FIRST_COMPLETED)
                 for future in finished:

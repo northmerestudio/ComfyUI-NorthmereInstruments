@@ -120,7 +120,7 @@ class Catalog:
         body = core[tag.end():] if tag else core
         if decision is not None:
             facts = frozenset({decision + '.' + core.strip()})
-        label = compact(body) or '(empty)'
+        label = ' '.join(body.split()) or '(empty)'
         if facts and decision is None:
             label = ', '.join(sorted(facts)) + ' => ' + label
         if wm:
