@@ -1,0 +1,11 @@
+# Neutral example for the weight tuner
+choose outfit = {casual @3 | formal @1}
+let scene = {indoors => in a studio @2 | outdoors => in a garden}
+let light = {soft => soft daylight @3 | hard => direct sunlight}
+let pose = {standing => standing | sitting => seated}
+let detail = {a book | a cup @2 | {a notebook | a sketchpad}}
+fn color() = {blue | green}
+require outdoors -> soft
+prefer indoors & hard * 2
+// Portrait
+A portrait ?outfit.casual{in a shirt}?outfit.formal{in a jacket}, $pose $scene in $light, holding $detail. A $color() scarf.
