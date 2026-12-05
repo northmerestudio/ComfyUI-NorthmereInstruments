@@ -7,8 +7,7 @@ Run from the ComfyUI-NorthmereInstruments project directory:
 """
 
 import argparse
-from pathlib import Path
-
+import secrets
 import sys
 from pathlib import Path
 
@@ -22,11 +21,17 @@ def main():
     parser.add_argument("template", type=Path, help="Input prompt template (.txt)")
     parser.add_argument("-o", "--output", type=Path, default=Path("generated_prompts.txt"))
     parser.add_argument("-n", "--count", type=int, default=100)
-    parser.add_argument("--seed", type=int, default=0, help="Starting seed")
+    parser.add_argument("--seed", type=int, default=None, help="Starting seed (random if omitted)")
     args = parser.parse_args()
 
-    if args.count < 1 or args.seed < 0 or args.seed + args.count > 2**64:
+    if not 1 <= args.count <= 2**64:
         parser.error("Count must be positive and seeds must fit in unsigned 64-bit range")
+
+    if args.seed is None:
+        args.seed = secrets.randbelow(2**64 - args.count + 1)
+
+    if args.seed < 0 or args.seed + args.count > 2**64:
+        parser.error("Seeds must fit in unsigned 64-bit range")
 
     template = args.template.read_text(encoding="utf-8")
 
@@ -34,11 +39,6 @@ def main():
         f"# Prompt {i + 1}\n{expand_prompt(template, seed=args.seed + i)}"
         for i in range(args.count)
     ]
-
-    args.output.write_text(
-        "\n\n".join(prompts) + "\n",
-        encoding="utf-8"
-    )
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text("\n".join(prompts) + "\n", encoding="utf-8")
