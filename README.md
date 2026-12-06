@@ -43,4 +43,4 @@ Restart ComfyUI and refresh the browser to load the nodes.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+This project is licensed under the MIT License.
