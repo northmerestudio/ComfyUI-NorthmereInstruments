@@ -20,7 +20,7 @@ def main():
     parser = argparse.ArgumentParser(description="Generate prompts using Northmere Instruments")
     parser.add_argument("template", type=Path, help="Input prompt template (.txt)")
     parser.add_argument("-o", "--output", type=Path, default=Path("generated_prompts.txt"))
-    parser.add_argument("-n", "--count", type=int, default=100)
+    parser.add_argument("-n", "--count", type=int, default=1000)
     parser.add_argument("--seed", type=int, default=None, help="Starting seed (random if omitted)")
     args = parser.parse_args()
 
